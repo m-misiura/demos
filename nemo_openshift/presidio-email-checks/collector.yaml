@@ -1,0 +1,153 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: presidio-otel-collector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: presidio-otel-collector-hostmount
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:hostmount-anyuid-v2
+subjects:
+  - kind: ServiceAccount
+    name: presidio-otel-collector
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: presidio-otel-collector-config
+data:
+  config.yaml: |
+    receivers:
+      otlp/application:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+      file_log/application:
+        include:
+          - /var/log/pods/${env:POD_NAMESPACE}_presidio-email-checks-*_*/nemo-guardrails/*.log
+        start_at: beginning
+        include_file_path: true
+        operators:
+          - type: container
+          # Accept only the compact PresidioStdout schema, including on replay.
+          - type: regex_parser
+            regex: '^\{"event":"guardrail\.evaluation","severity":"(?P<level>INFO|ERROR)","interaction_id":"(?P<interaction_id>[0-9a-fA-F-]{36})","rail_type":"input","rail":"detect sensitive data on input","verdict":"(?P<verdict>ALLOW|BLOCK|ERROR)"\}\z'
+            on_error: drop_quiet
+            severity:
+              parse_from: attributes.level
+
+    processors:
+      transform/privacy:
+        trace_statements:
+          - delete_matching_keys(span.attributes, "^action[.]param[.]")
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 128
+      resource/application:
+        attributes:
+          - key: log.type
+            value: application
+            action: upsert
+          - key: service.name
+            value: presidio-email-checks
+            action: upsert
+      batch: {}
+
+    exporters:
+      debug:
+        verbosity: detailed
+
+    service:
+      telemetry:
+        logs:
+          level: info
+      pipelines:
+        traces:
+          receivers: [otlp/application]
+          processors: [memory_limiter, transform/privacy, batch]
+          exporters: [debug]
+        metrics:
+          receivers: [otlp/application]
+          processors: [memory_limiter, batch]
+          exporters: [debug]
+        logs/application:
+          receivers: [file_log/application]
+          processors: [memory_limiter, resource/application, batch]
+          exporters: [debug]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: presidio-otel-collector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: presidio-otel-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: presidio-otel-collector
+    spec:
+      serviceAccountName: presidio-otel-collector
+      containers:
+        - name: collector
+          image: otel/opentelemetry-collector-contrib:0.167.0
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            seLinuxOptions:
+              type: container_logreader_t
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          args:
+            - --config=/etc/otelcol/config.yaml
+          ports:
+            - name: otlp-grpc-app
+              containerPort: 4317
+            - name: otlp-http-app
+              containerPort: 4318
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
+              readOnly: true
+            - name: varlogpods
+              mountPath: /var/log/pods
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: presidio-otel-collector-config
+        - name: varlogpods
+          hostPath:
+            path: /var/log/pods
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: presidio-otel-collector
+spec:
+  selector:
+    app.kubernetes.io/name: presidio-otel-collector
+  ports:
+    - name: otlp-grpc-app
+      port: 4317
+      targetPort: 4317
+    - name: otlp-http-app
+      port: 4318
+      targetPort: 4318

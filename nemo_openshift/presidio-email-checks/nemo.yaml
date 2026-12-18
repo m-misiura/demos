@@ -1,0 +1,24 @@
+apiVersion: trustyai.opendatahub.io/v1alpha1
+kind: NemoGuardrails
+metadata:
+  name: presidio-email-checks
+spec:
+  exposeRoute: true
+  nemoConfigs:
+    - name: email
+      default: true
+      configMaps:
+        - presidio-email-checks-config
+  env:
+    - name: TLDEXTRACT_CACHE
+      value: /tmp/tldextract
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: http://presidio-otel-collector:4318
+    - name: OTEL_EXPORTER_OTLP_PROTOCOL
+      value: http/protobuf
+    - name: OTEL_SERVICE_NAME
+      value: presidio-email-checks
+    - name: OTEL_TRACES_EXPORTER
+      value: otlp
+    - name: OTEL_METRICS_EXPORTER
+      value: otlp

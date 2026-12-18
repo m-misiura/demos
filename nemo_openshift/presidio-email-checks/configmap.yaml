@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: presidio-email-checks-config
+data:
+  config.yaml: |
+    tracing:
+      enabled: true
+      span_format: opentelemetry
+      enable_content_capture: false
+      adapters:
+        - name: OpenTelemetry
+        - name: PresidioStdout
+    rails:
+      config:
+        sensitive_data_detection:
+          input:
+            entities:
+              - EMAIL_ADDRESS
+      input:
+        flows:
+          - detect sensitive data on input
+
+  config.py: |
+    import json
+    import logging
+
+    from nemoguardrails.logging.verbose import VerboseHandler
+    from nemoguardrails.tracing.adapters.base import InteractionLogAdapter
+    from nemoguardrails.tracing.adapters.registry import LogAdapterRegistry, register_log_adapter
+
+
+    class PresidioStdout(InteractionLogAdapter):
+        def transform(self, interaction_log):
+            for rail in interaction_log.activated_rails:
+                if (rail.type, rail.name) != ("input", "detect sensitive data on input"):
+                    continue
+
+                # An exception can also stop a rail. Require a completed decision.
+                result = next(
+                    (a.return_value for a in rail.executed_actions if a.action_name == "detect_sensitive_data"),
+                    None,
+                )
+                # NeMo versions return a bool or a RailOutcome.
+                blocked = getattr(result, "is_blocked", result)
+                verdict = "ERROR"
+                if isinstance(blocked, bool) and blocked == rail.stop and not getattr(result, "failed", False):
+                    verdict = "BLOCK" if blocked else "ALLOW"
+
+                # Never serialize the interaction, action parameters or response.
+                print(json.dumps({
+                    "event": "guardrail.evaluation",
+                    "severity": "ERROR" if verdict == "ERROR" else "INFO",
+                    "interaction_id": interaction_log.id,
+                    "rail_type": rail.type,
+                    "rail": rail.name,
+                    "verdict": verdict,
+                }, separators=(",", ":")), flush=True)
+
+        async def transform_async(self, interaction_log):
+            self.transform(interaction_log)
+
+
+    def init(rails):
+        # This single-config demo server enables verbose event dumps by default.
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            if isinstance(handler, VerboseHandler):
+                root.removeHandler(handler)
+        if "PresidioStdout" not in LogAdapterRegistry().list():
+            register_log_adapter(PresidioStdout, "PresidioStdout")
+
+  rails.co: |
+    # The server requires this file. Presidio's built-in flow is enabled in config.yaml.
